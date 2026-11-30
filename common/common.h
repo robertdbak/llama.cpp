@@ -563,6 +563,17 @@ struct common_params {
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector
+    std::string npz_path               = "";     // .npz / .carto.npz / lens / atlas / glasses / bundle / bus path
+    std::string npz_model              = "";     // observer / port / carto model alias inside multi-model .npz
+    std::string npz_mode               = "auto"; // auto | cayley | transplant | scrub | denoise | ot | tunnel | cvec
+    int32_t     npz_layer              = -1;     // target layer (-1 = auto, -2 = all layers for lens scrub)
+    float       npz_strength           = 1.0f;   // global strength, Cayley tangent t, or denoise alpha
+    float       npz_band               = 0.0f;   // deadband fraction for tunnel / ot
+    bool        npz_preserve_norm      = false;  // preserve ||h||_2 in subspace ops
+    bool        npz_allow_unsafe_linear = false; // override SpaceCard forbidden_actions linear_add guardrail
+    std::vector<float> npz_packet_2d;            // optional [cx, cy] donor packet for geodesic transplant
+    std::vector<std::pair<std::string, float>> npz_steer; // named dial / stance / direction / gauge / bus shifts
+    std::vector<std::string> npz_pins;                    // invariant dial / stance / direction names
     bool    offline                    = false;
 
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.

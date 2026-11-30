@@ -10,6 +10,7 @@
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "npz-adapter.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "unicode.h"
@@ -1481,6 +1482,32 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         }
     }
 
+    if (!params.npz_path.empty()) {
+        std::string npz_err;
+        auto npz_bnd = llama_npz_bundle::load_from_file(params.npz_path, &npz_err);
+        if (!npz_bnd) {
+            COM_ERR("failed to load .npz adapter '%s': %s\n", params.npz_path.c_str(), npz_err.c_str());
+            return res;
+        }
+        llama_npz_apply_params ap;
+        ap.model_name          = params.npz_model;
+        ap.mode                = params.npz_mode;
+        ap.layer               = params.npz_layer;
+        ap.strength            = params.npz_strength;
+        ap.band                = params.npz_band;
+        ap.preserve_norm       = params.npz_preserve_norm;
+        ap.allow_unsafe_linear = params.npz_allow_unsafe_linear;
+        ap.packet_2d           = params.npz_packet_2d;
+        ap.steer               = params.npz_steer;
+        ap.pins                = params.npz_pins;
+        if (!npz_bnd->apply_to_context(lctx, ap, &npz_err)) {
+            COM_ERR("failed to apply .npz adapter '%s': %s\n", params.npz_path.c_str(), npz_err.c_str());
+            return res;
+        }
+        COM_INF("applied .npz adapter '%s' (%s, mode=%s, strength=%.3f)\n",
+                params.npz_path.c_str(), npz_bnd->kind_name().c_str(), params.npz_mode.c_str(), params.npz_strength);
+    }
+
     if (llama_pooling_type(lctx) == LLAMA_POOLING_TYPE_RANK) {
         bool ok = true;
 
@@ -2002,6 +2029,22 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
 
 static common_control_vector_data common_control_vector_load_one(const common_control_vector_load_info & load_info, int32_t n_layer) {
     common_control_vector_data result = { -1, {} };
+
+    std::string npz_file, npz_sel;
+    if (llama_npz_is_npz_spec(load_info.fname, &npz_file, &npz_sel)) {
+        std::string npz_err;
+        auto bnd = llama_npz_bundle::load_from_file(npz_file, &npz_err);
+        if (!bnd) {
+            COM_ERR("failed to load .npz control vector from %s: %s\n", npz_file.c_str(), npz_err.c_str());
+            return result;
+        }
+        if (!bnd->extract_cvec_data(n_layer, npz_sel, load_info.strength, result.n_embd, result.data, &npz_err)) {
+            COM_ERR("failed to extract control vector from %s: %s\n", load_info.fname.c_str(), npz_err.c_str());
+            result.n_embd = -1;
+            result.data.clear();
+        }
+        return result;
+    }
 
     ggml_context * ctx = nullptr;
     struct gguf_init_params meta_gguf_params = {

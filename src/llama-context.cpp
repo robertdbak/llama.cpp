@@ -1819,9 +1819,142 @@ bool llama_context::set_adapter_cvec(
 
     bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
 
+    gf_res_prev_active = nullptr;
     sched_need_reserve = true;
 
     return res;
+}
+
+bool llama_context::set_adapter_tunnel(
+            int32_t   il,
+        const float * dir,
+            int32_t   n_embd,
+              float   target,
+              float   cap,
+              float   tol) {
+    bool changed = false;
+    bool res = cvec->set_tunnel(model, il, dir, n_embd, target, cap, tol, changed);
+
+    if (changed) {
+        gf_res_prev_active = nullptr;
+        sched_need_reserve = true;
+    }
+
+    return res;
+}
+
+void llama_context::clear_adapter_tunnel() {
+    if (cvec->clear_tunnel()) {
+        gf_res_prev_active = nullptr;
+        sched_need_reserve = true;
+    }
+}
+
+bool llama_context::set_adapter_ot(
+            int32_t   il,
+            int32_t   k,
+        const float * U,
+            int32_t   n_embd,
+        const float * shape_c,
+        const float * M_col,
+              float   target,
+              float   cap,
+              float   tol) {
+    bool changed = false;
+    bool res = cvec->set_ot(model, il, k, U, n_embd, shape_c, M_col, target, cap, tol, changed);
+
+    if (changed) {
+        gf_res_prev_active = nullptr;
+        sched_need_reserve = true;
+    }
+
+    return res;
+}
+
+void llama_context::clear_adapter_ot() {
+    if (cvec->clear_ot()) {
+        gf_res_prev_active = nullptr;
+        sched_need_reserve = true;
+    }
+}
+
+bool llama_context::set_adapter_subspace(
+            int32_t   il,
+            int32_t   r,
+            int32_t   n_embd,
+        const float * mu,
+        const float * W,
+        const float * A,
+              float   keep_res,
+              float   scale,
+               bool   preserve_norm,
+               bool   skip_bos) {
+    bool changed = false;
+    bool res = cvec->set_subspace(model, il, r, n_embd, mu, W, A, keep_res, scale, preserve_norm, skip_bos, changed);
+
+    if (changed) {
+        gf_res_prev_active = nullptr;
+        sched_need_reserve = true;
+    }
+
+    return res;
+}
+
+void llama_context::clear_adapter_subspace() {
+    if (cvec->clear_subspace()) {
+        gf_res_prev_active = nullptr;
+        sched_need_reserve = true;
+    }
+}
+
+bool llama_context::set_adapter_cayley(
+            int32_t   il,
+            int32_t   n_planes,
+        const float * planes,
+        const float * strengths,
+            int32_t   n_embd,
+               bool   skip_bos) {
+    bool changed = false;
+    bool res = cvec->set_cayley(model, il, n_planes, planes, strengths, n_embd, skip_bos, changed);
+
+    if (changed) {
+        gf_res_prev_active = nullptr;
+        sched_need_reserve = true;
+    }
+
+    return res;
+}
+
+void llama_context::clear_adapter_cayley() {
+    if (cvec->clear_cayley()) {
+        gf_res_prev_active = nullptr;
+        sched_need_reserve = true;
+    }
+}
+
+bool llama_context::set_adapter_transplant(
+            int32_t   il,
+        const float * U2,
+        const float * donor_coords,
+            int32_t   n_embd,
+              float   max_cap_frac,
+               bool   skip_bos) {
+    bool changed = false;
+    bool res = cvec->set_transplant(model, il, U2, donor_coords, n_embd, max_cap_frac, skip_bos, changed);
+
+    if (changed) {
+        gf_res_prev_active = nullptr;
+        sched_need_reserve = true;
+    }
+
+    return res;
+}
+
+void llama_context::clear_adapter_transplant() {
+    if (cvec->clear_transplant()) {
+        gf_res_prev_active = nullptr;
+        sched_need_reserve = true;
+    }
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -4861,6 +4994,88 @@ int32_t llama_set_adapter_cvec(
     bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
 
     return res ? 0 : -1;
+}
+
+int32_t llama_set_adapter_tunnel(
+        llama_context * ctx,
+              int32_t   il,
+          const float * dir,
+              int32_t   n_embd,
+                float   target,
+                float   cap,
+                float   tol) {
+    return ctx->set_adapter_tunnel(il, dir, n_embd, target, cap, tol) ? 0 : -1;
+}
+
+void llama_clear_adapter_tunnel(llama_context * ctx) {
+    ctx->clear_adapter_tunnel();
+}
+
+int32_t llama_set_adapter_ot(
+        llama_context * ctx,
+              int32_t   il,
+              int32_t   k,
+          const float * U,
+              int32_t   n_embd,
+          const float * shape_c,
+          const float * M_col,
+                float   target,
+                float   cap,
+                float   tol) {
+    return ctx->set_adapter_ot(il, k, U, n_embd, shape_c, M_col, target, cap, tol) ? 0 : -1;
+}
+
+void llama_clear_adapter_ot(llama_context * ctx) {
+    ctx->clear_adapter_ot();
+}
+
+int32_t llama_set_adapter_subspace(
+        llama_context * ctx,
+              int32_t   il,
+              int32_t   r,
+              int32_t   n_embd,
+          const float * mu,
+          const float * W,
+          const float * A,
+                float   keep_res,
+                float   scale,
+              int32_t   preserve_norm,
+              int32_t   skip_bos) {
+    return ctx->set_adapter_subspace(il, r, n_embd, mu, W, A, keep_res, scale, preserve_norm != 0, skip_bos != 0) ? 0 : -1;
+}
+
+void llama_clear_adapter_subspace(llama_context * ctx) {
+    ctx->clear_adapter_subspace();
+}
+
+int32_t llama_set_adapter_cayley(
+        llama_context * ctx,
+              int32_t   il,
+              int32_t   n_planes,
+          const float * planes,
+          const float * strengths,
+              int32_t   n_embd,
+              int32_t   skip_bos) {
+    return ctx->set_adapter_cayley(il, n_planes, planes, strengths, n_embd, skip_bos != 0) ? 0 : -1;
+}
+
+void llama_clear_adapter_cayley(llama_context * ctx) {
+    ctx->clear_adapter_cayley();
+}
+
+int32_t llama_set_adapter_transplant(
+        llama_context * ctx,
+              int32_t   il,
+          const float * U2,
+          const float * donor_coords,
+              int32_t   n_embd,
+                float   max_cap_frac,
+              int32_t   skip_bos) {
+    return ctx->set_adapter_transplant(il, U2, donor_coords, n_embd, max_cap_frac, skip_bos != 0) ? 0 : -1;
+}
+
+void llama_clear_adapter_transplant(llama_context * ctx) {
+    ctx->clear_adapter_transplant();
 }
 
 //

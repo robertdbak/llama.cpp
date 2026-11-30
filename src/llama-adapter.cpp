@@ -4,6 +4,8 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 
+#include <algorithm>
+#include <cmath>
 #include <map>
 #include <cassert>
 #include <cerrno>
@@ -21,21 +23,973 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
     return tensors[il];
 }
 
-ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
+ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il, bool has_pos0) const {
+    cur = apply_subspace(ctx, cur, il, has_pos0);
+    cur = apply_cayley(ctx, cur, il, has_pos0);
+    cur = apply_transplant(ctx, cur, il, has_pos0);
+
     ggml_tensor * layer_dir = tensor_for(il);
     if (layer_dir != nullptr) {
         cur = ggml_add(ctx, cur, layer_dir);
     }
 
-    return cur;
+    cur = apply_tunnel(ctx, cur, il);
+    return apply_ot(ctx, cur, il);
+}
+
+// clamp(x, -t, t) with t a [1] tensor: relu(x + t) - relu(x - t) - t
+static ggml_tensor * clamp_sym(ggml_context * ctx, ggml_tensor * x, ggml_tensor * t) {
+    ggml_tensor * hi = ggml_relu(ctx, ggml_add(ctx, x, t));
+    ggml_tensor * lo = ggml_relu(ctx, ggml_sub(ctx, x, t));
+    return ggml_sub(ctx, ggml_sub(ctx, hi, lo), t);
+}
+
+ggml_tensor * llama_adapter_cvec::apply_tunnel(ggml_context * ctx, ggml_tensor * cur, int il) const {
+    if (il < 0 || (size_t) il >= tunnel_on.size() || !tunnel_on[il]) {
+        return cur;
+    }
+
+    ggml_tensor * dir    = tunnel_dir[il];                          // [n_embd]
+    ggml_tensor * target = ggml_view_1d(ctx, tunnel_par[il], 1, 0 * sizeof(float));
+    ggml_tensor * cap    = ggml_view_1d(ctx, tunnel_par[il], 1, 1 * sizeof(float));
+    ggml_tensor * tol    = ggml_view_1d(ctx, tunnel_par[il], 1, 2 * sizeof(float));
+
+    // each token's reading along the direction, and how far it is from the target: [1, n_tokens]
+    ggml_tensor * r   = ggml_sum_rows(ctx, ggml_mul(ctx, cur, dir));
+    ggml_format_name(r, "tunnel_r-%d", il); // the reading before the tunnel acts: observable through cb_eval
+    ggml_tensor * gap = ggml_neg(ctx, ggml_sub(ctx, r, target));
+
+    // the band: a reading within tol of the target is left alone, one outside goes to the band's nearer edge
+    gap = ggml_sub(ctx, gap, clamp_sym(ctx, gap, tol));
+    // the cap: no token moves further than this
+    gap = clamp_sym(ctx, gap, cap);
+
+    ggml_tensor * moved = ggml_add(ctx, cur, ggml_mul(ctx, ggml_repeat(ctx, dir, cur), gap));
+
+    // keep each token's norm
+    ggml_tensor * n0 = ggml_sqrt(ctx, ggml_clamp(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, cur)),   1e-16f, 1e30f));
+    ggml_tensor * n1 = ggml_sqrt(ctx, ggml_clamp(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, moved)), 1e-16f, 1e30f));
+
+    return ggml_mul(ctx, moved, ggml_div(ctx, n0, n1));
+}
+
+bool llama_adapter_cvec::init_tunnel(const llama_model & model) {
+    const auto & hparams = model.hparams;
+
+    GGML_ASSERT(tunnel_dir.empty());
+
+    std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = ctx_map.find(buft);
+        if (it == ctx_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ 2*hparams.n_layer()*ggml_tensor_overhead(),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+
+            ctx_map[buft] = ctx;
+            ctxs.emplace_back(ctx);
+
+            return ctx;
+        }
+
+        return it->second;
+    };
+
+    for (size_t il = 0; il < hparams.n_layer(); il++) {
+        ggml_context * ctx = ctx_for_buft(model.select_buft(il));
+        if (!ctx) {
+            LLAMA_LOG_ERROR("%s: failed to allocate context for the tunnel\n", __func__);
+            return false;
+        }
+        tunnel_dir.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd));
+        tunnel_par.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3));
+    }
+    tunnel_on.assign(hparams.n_layer(), false);
+
+    for (auto it : ctx_map) {
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(it.second, it.first);
+        if (!buf) {
+            LLAMA_LOG_ERROR("%s: failed to allocate buffer for the tunnel\n", __func__);
+            return false;
+        }
+        ggml_backend_buffer_clear(buf, 0);
+        bufs.emplace_back(buf);
+    }
+
+    return true;
+}
+
+bool llama_adapter_cvec::set_tunnel(
+        const llama_model & model,
+        int32_t il,
+        const float * dir,
+        int32_t n_embd,
+        float target,
+        float cap,
+        float tol,
+        bool & changed) {
+    const auto & hparams = model.hparams;
+    changed = false;
+
+    if (il < 0 || il >= (int32_t) hparams.n_layer()) {
+        LLAMA_LOG_ERROR("%s: layer %d is out of range\n", __func__, il);
+        return false;
+    }
+
+    if (dir == nullptr) {
+        if ((size_t) il < tunnel_on.size() && tunnel_on[il]) {
+            tunnel_on[il] = false;
+            changed = true;
+        }
+        return true;
+    }
+
+    if (n_embd != (int32_t) hparams.n_embd) {
+        LLAMA_LOG_ERROR("%s: the tunnel's n_embd does not match the model\n", __func__);
+        return false;
+    }
+
+    if (tunnel_dir.empty() && !init_tunnel(model)) {
+        return false;
+    }
+
+    const float par[3] = { target, cap < 0.0f ? 0.0f : cap, tol < 0.0f ? 0.0f : tol };
+    ggml_backend_tensor_set(tunnel_dir[il], dir, 0, n_embd * sizeof(float));
+    ggml_backend_tensor_set(tunnel_par[il], par, 0, sizeof(par));
+
+    if (!tunnel_on[il]) {
+        tunnel_on[il] = true;
+        changed = true;
+    }
+
+    return true;
+}
+
+bool llama_adapter_cvec::clear_tunnel() {
+    bool any = false;
+    for (size_t il = 0; il < tunnel_on.size(); il++) {
+        any = any || tunnel_on[il];
+        tunnel_on[il] = false;
+    }
+    return any;
+}
+
+ggml_tensor * llama_adapter_cvec::apply_ot(ggml_context * ctx, ggml_tensor * cur, int il) const {
+    if (il < 0 || (size_t) il >= ot_k.size() || ot_k[il] <= 0) {
+        return cur;
+    }
+
+    const int32_t k      = ot_k[il];
+    const int64_t n_embd = cur->ne[0];
+    ggml_tensor * rows   = cur;
+
+    // 1. Optional (k-1)-dim orthogonal prosody covariance alignment in U[1..k-1]
+    if (k > 1) {
+        const int32_t k_perp = k - 1;
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        ggml_tensor * U_perp = ggml_view_2d(ctx, ot_U[il], n_embd, k_perp, row_bytes, row_bytes);
+        ggml_tensor * m_perp = ggml_view_1d(ctx, ot_center[il], k_perp, 0);
+        ggml_tensor * M_mat  = ggml_view_2d(ctx, ot_M[il], k_perp, k_perp, (size_t) k_perp * sizeof(float), 0);
+
+        ggml_tensor * z_perp   = ggml_mul_mat(ctx, U_perp, rows);         // [k_perp, n_tokens]
+        ggml_tensor * c_perp   = ggml_sub(ctx, z_perp, m_perp);           // [k_perp, n_tokens]
+        ggml_tensor * dz_perp  = ggml_mul_mat(ctx, M_mat, c_perp);        // [k_perp, n_tokens]
+        ggml_tensor * U_perp_T = ggml_cont(ctx, ggml_transpose(ctx, U_perp)); // [k_perp, n_embd]
+        ggml_tensor * delta    = ggml_mul_mat(ctx, U_perp_T, dz_perp);    // [n_embd, n_tokens]
+        ggml_tensor * moved    = ggml_add(ctx, rows, delta);
+
+        ggml_tensor * n0 = ggml_sqrt(ctx, ggml_clamp(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, rows)),  1e-16f, 1e30f));
+        ggml_tensor * n1 = ggml_sqrt(ctx, ggml_clamp(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, moved)), 1e-16f, 1e30f));
+        rows = ggml_mul(ctx, moved, ggml_div(ctx, n0, n1));
+    }
+
+    // 2. Exact planar rotation (rotate_level) along U[0], keeping ||rows||
+    ggml_tensor * u0     = ggml_view_1d(ctx, ot_U[il], n_embd, 0);
+    ggml_tensor * target = ggml_view_1d(ctx, ot_par[il], 1, 0 * sizeof(float));
+    ggml_tensor * cap    = ggml_view_1d(ctx, ot_par[il], 1, 1 * sizeof(float));
+    ggml_tensor * tol    = ggml_view_1d(ctx, ot_par[il], 1, 2 * sizeof(float));
+
+    ggml_tensor * r_par = ggml_sum_rows(ctx, ggml_mul(ctx, rows, u0));    // [1, n_tokens]
+    ggml_format_name(r_par, "tunnel_r-%d", il);
+
+    ggml_tensor * gap = ggml_neg(ctx, ggml_sub(ctx, r_par, target));
+    gap = ggml_sub(ctx, gap, clamp_sym(ctx, gap, tol));
+    gap = clamp_sym(ctx, gap, cap);
+
+    ggml_tensor * norm2 = ggml_sum_rows(ctx, ggml_sqr(ctx, rows));        // [1, n_tokens]
+    ggml_tensor * norm  = ggml_sqrt(ctx, ggml_clamp(ctx, norm2, 1e-16f, 1e30f));
+    ggml_tensor * lim   = ggml_scale(ctx, norm, 0.99f);
+    ggml_tensor * t_par = clamp_sym(ctx, ggml_add(ctx, r_par, gap), lim);
+
+    ggml_tensor * u0_b      = ggml_repeat(ctx, u0, rows);
+    ggml_tensor * r_perp    = ggml_sub(ctx, rows, ggml_mul(ctx, u0_b, r_par));
+    ggml_tensor * perp_norm = ggml_sqrt(ctx, ggml_clamp(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, r_perp)), 1e-14f, 1e30f));
+    ggml_tensor * t_perp    = ggml_sqrt(ctx, ggml_relu(ctx, ggml_sub(ctx, norm2, ggml_sqr(ctx, t_par))));
+    ggml_tensor * scale     = ggml_div(ctx, t_perp, perp_norm);
+
+    return ggml_add(ctx, ggml_mul(ctx, r_perp, scale), ggml_mul(ctx, u0_b, t_par));
+}
+
+bool llama_adapter_cvec::init_ot(const llama_model & model) {
+    const auto & hparams = model.hparams;
+
+    GGML_ASSERT(ot_U.empty());
+
+    std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = ctx_map.find(buft);
+        if (it == ctx_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ 4 * hparams.n_layer() * ggml_tensor_overhead(),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+
+            ctx_map[buft] = ctx;
+            ctxs.emplace_back(ctx);
+            return ctx;
+        }
+        return it->second;
+    };
+
+    const int32_t m_dim = OT_MAX_K - 1;
+    for (size_t il = 0; il < hparams.n_layer(); il++) {
+        ggml_context * ctx = ctx_for_buft(model.select_buft(il));
+        if (!ctx) {
+            LLAMA_LOG_ERROR("%s: failed to allocate context for OT\n", __func__);
+            return false;
+        }
+        ot_U.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd, OT_MAX_K));
+        ot_center.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m_dim));
+        ot_M.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m_dim * m_dim));
+        ot_par.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3));
+    }
+    ot_k.assign(hparams.n_layer(), 0);
+
+    for (auto it : ctx_map) {
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(it.second, it.first);
+        if (!buf) {
+            LLAMA_LOG_ERROR("%s: failed to allocate buffer for OT\n", __func__);
+            return false;
+        }
+        ggml_backend_buffer_clear(buf, 0);
+        bufs.emplace_back(buf);
+    }
+
+    return true;
+}
+
+bool llama_adapter_cvec::set_ot(
+        const llama_model & model,
+        int32_t il,
+        int32_t k,
+        const float * U,
+        int32_t n_embd,
+        const float * shape_c,
+        const float * M_col,
+        float target,
+        float cap,
+        float tol,
+        bool & changed) {
+    const auto & hparams = model.hparams;
+    changed = false;
+
+    if (il < 0 || il >= (int32_t) hparams.n_layer()) {
+        LLAMA_LOG_ERROR("%s: layer %d is out of range\n", __func__, il);
+        return false;
+    }
+
+    if (U == nullptr || k <= 0) {
+        if ((size_t) il < ot_k.size() && ot_k[il] != 0) {
+            ot_k[il] = 0;
+            changed = true;
+        }
+        return true;
+    }
+
+    if (k > OT_MAX_K || n_embd != (int32_t) hparams.n_embd) {
+        LLAMA_LOG_ERROR("%s: invalid k (%d) or n_embd (%d)\n", __func__, k, n_embd);
+        return false;
+    }
+
+    if (ot_U.empty() && !init_ot(model)) {
+        return false;
+    }
+
+    ggml_backend_tensor_set(ot_U[il], U, 0, (size_t) k * n_embd * sizeof(float));
+    if (k > 1) {
+        const int32_t k_perp = k - 1;
+        ggml_backend_tensor_set(ot_center[il], shape_c, 0, (size_t) k_perp * sizeof(float));
+        ggml_backend_tensor_set(ot_M[il], M_col, 0, (size_t) k_perp * k_perp * sizeof(float));
+    }
+    const float par[3] = { target, cap < 0.0f ? 0.0f : cap, tol < 0.0f ? 0.0f : tol };
+    ggml_backend_tensor_set(ot_par[il], par, 0, sizeof(par));
+
+    if (ot_k[il] != k) {
+        ot_k[il] = k;
+        changed = true;
+    }
+
+    return true;
+}
+
+bool llama_adapter_cvec::clear_ot() {
+    bool any = false;
+    for (size_t il = 0; il < ot_k.size(); il++) {
+        any = any || (ot_k[il] != 0);
+        ot_k[il] = 0;
+    }
+    return any;
+}
+
+ggml_tensor * llama_adapter_cvec::apply_subspace(ggml_context * ctx, ggml_tensor * cur, int il, bool has_pos0) const {
+    if (il < 0 || (size_t) il >= sub_r.size() || sub_r[il] <= 0) {
+        return cur;
+    }
+
+    const int32_t r             = sub_r[il];
+    const uint8_t flags         = sub_flags[il];
+    const bool    preserve_norm = (flags & 1u) != 0;
+    const bool    skip_bos      = (flags & 2u) != 0;
+    const bool    pure_residual = (flags & 4u) != 0;
+    const int64_t n_embd        = cur->ne[0];
+
+    ggml_tensor * mu     = sub_mu[il];
+    ggml_tensor * W_view = ggml_view_2d(ctx, sub_W[il], n_embd, r, (size_t) n_embd * sizeof(float), 0);
+    ggml_tensor * hc     = ggml_sub(ctx, cur, mu);                       // [n_embd, n_tokens]
+    ggml_tensor * z      = ggml_mul_mat(ctx, W_view, hc);                // [r, n_tokens]
+    ggml_format_name(z, "subspace_z-%d", il);
+
+    ggml_tensor * A_view  = ggml_view_2d(ctx, sub_A[il], r, n_embd, (size_t) r * sizeof(float), 0);
+    ggml_tensor * az      = ggml_mul_mat(ctx, A_view, z);                // [n_embd, n_tokens]
+    ggml_tensor * scale_t = ggml_view_1d(ctx, sub_par[il], 1, 2 * sizeof(float));
+
+    if (skip_bos && has_pos0 && cur->ne[1] <= 1) {
+        return ggml_add(ctx, cur, ggml_scale(ctx, az, 0.0f));
+    }
+
+    ggml_tensor * moved = nullptr;
+    if (pure_residual) {
+        moved = ggml_add(ctx, cur, ggml_mul(ctx, az, ggml_repeat(ctx, scale_t, az)));
+    } else {
+        ggml_tensor * keep_t = ggml_view_1d(ctx, sub_par[il], 1, 0 * sizeof(float));
+        ggml_tensor * omk_t  = ggml_view_1d(ctx, sub_par[il], 1, 1 * sizeof(float));
+        ggml_tensor * base   = ggml_add(ctx,
+                ggml_mul(ctx, cur, ggml_repeat(ctx, keep_t, cur)),
+                ggml_mul(ctx, ggml_repeat(ctx, mu, cur), ggml_repeat(ctx, omk_t, cur)));
+        moved = ggml_add(ctx, base, ggml_mul(ctx, az, ggml_repeat(ctx, scale_t, az)));
+    }
+
+    if (preserve_norm) {
+        ggml_tensor * n0 = ggml_sqrt(ctx, ggml_clamp(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, cur)),   1e-16f, 1e30f));
+        ggml_tensor * n1 = ggml_sqrt(ctx, ggml_clamp(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, moved)), 1e-16f, 1e30f));
+        moved = ggml_mul(ctx, moved, ggml_div(ctx, n0, n1));
+    }
+
+    if (skip_bos && has_pos0 && cur->ne[1] > 1) {
+        ggml_tensor * head0 = ggml_view_2d(ctx, cur,   n_embd, 1,            cur->nb[1],   0);
+        ggml_tensor * tail  = ggml_view_2d(ctx, moved, n_embd, cur->ne[1]-1, moved->nb[1], moved->nb[1]);
+        moved = ggml_concat(ctx, head0, tail, 1);
+    }
+
+    return moved;
+}
+
+bool llama_adapter_cvec::init_subspace(const llama_model & model) {
+    const auto & hparams = model.hparams;
+
+    GGML_ASSERT(sub_W.empty());
+
+    std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = ctx_map.find(buft);
+        if (it == ctx_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ 4 * hparams.n_layer() * ggml_tensor_overhead(),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+
+            ctx_map[buft] = ctx;
+            ctxs.emplace_back(ctx);
+            return ctx;
+        }
+        return it->second;
+    };
+
+    for (size_t il = 0; il < hparams.n_layer(); il++) {
+        ggml_context * ctx = ctx_for_buft(model.select_buft(il));
+        if (!ctx) {
+            LLAMA_LOG_ERROR("%s: failed to allocate context for subspace\n", __func__);
+            return false;
+        }
+        sub_mu.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd));
+        sub_W.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd, SUBSPACE_MAX_R));
+        sub_A.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) SUBSPACE_MAX_R * hparams.n_embd));
+        sub_par.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3));
+    }
+    sub_r.assign(hparams.n_layer(), 0);
+    sub_flags.assign(hparams.n_layer(), 0);
+
+    for (auto it : ctx_map) {
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(it.second, it.first);
+        if (!buf) {
+            LLAMA_LOG_ERROR("%s: failed to allocate buffer for subspace\n", __func__);
+            return false;
+        }
+        ggml_backend_buffer_clear(buf, 0);
+        bufs.emplace_back(buf);
+    }
+
+    return true;
+}
+
+bool llama_adapter_cvec::set_subspace(
+        const llama_model & model,
+        int32_t il,
+        int32_t r,
+        int32_t n_embd,
+        const float * mu,
+        const float * W,
+        const float * A,
+        float keep_res,
+        float scale,
+        bool preserve_norm,
+        bool skip_bos,
+        bool & changed) {
+    const auto & hparams = model.hparams;
+    changed = false;
+
+    if (il < 0 || il >= (int32_t) hparams.n_layer()) {
+        LLAMA_LOG_ERROR("%s: layer %d is out of range\n", __func__, il);
+        return false;
+    }
+
+    if (W == nullptr || A == nullptr || r <= 0) {
+        if ((size_t) il < sub_r.size() && sub_r[il] != 0) {
+            sub_r[il] = 0;
+            changed = true;
+        }
+        return true;
+    }
+
+    if (r > SUBSPACE_MAX_R || n_embd != (int32_t) hparams.n_embd) {
+        LLAMA_LOG_ERROR("%s: invalid r (%d, max %d) or n_embd (%d != %u)\n",
+                __func__, r, SUBSPACE_MAX_R, n_embd, hparams.n_embd);
+        return false;
+    }
+
+    if (sub_W.empty() && !init_subspace(model)) {
+        return false;
+    }
+
+    if (mu != nullptr) {
+        ggml_backend_tensor_set(sub_mu[il], mu, 0, (size_t) n_embd * sizeof(float));
+    } else {
+        std::vector<float> zeros(n_embd, 0.0f);
+        ggml_backend_tensor_set(sub_mu[il], zeros.data(), 0, (size_t) n_embd * sizeof(float));
+    }
+    ggml_backend_tensor_set(sub_W[il], W, 0, (size_t) r * n_embd * sizeof(float));
+    ggml_backend_tensor_set(sub_A[il], A, 0, (size_t) n_embd * r * sizeof(float));
+
+    const float par[3] = { keep_res, 1.0f - keep_res, scale };
+    ggml_backend_tensor_set(sub_par[il], par, 0, sizeof(par));
+
+    const bool pure_res = std::fabs(keep_res - 1.0f) < 1e-6f;
+    const uint8_t flg = (preserve_norm ? 1u : 0u) | (skip_bos ? 2u : 0u) | (pure_res ? 4u : 0u);
+    if (sub_r[il] != r || sub_flags[il] != flg) {
+        sub_r[il]     = r;
+        sub_flags[il] = flg;
+        changed       = true;
+    }
+
+    return true;
+}
+
+bool llama_adapter_cvec::clear_subspace() {
+    bool any = false;
+    for (size_t il = 0; il < sub_r.size(); il++) {
+        any = any || (sub_r[il] != 0);
+        sub_r[il] = 0;
+    }
+    return any;
+}
+
+static inline ggml_tensor * mul_mat_f32_exact(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b) {
+    ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+    ggml_prec_set_acc(out, GGML_PREC_F32);
+    ggml_prec_set_src(out, GGML_PREC_F32, 0);
+    ggml_prec_set_src(out, GGML_PREC_F32, 1);
+    return out;
+}
+
+ggml_tensor * llama_adapter_cvec::apply_cayley(ggml_context * ctx, ggml_tensor * cur, int il, bool has_pos0) const {
+    if (il < 0 || (size_t) il >= cayley_r.size() || cayley_r[il] <= 0) {
+        return cur;
+    }
+
+    const int32_t r        = cayley_r[il];
+    const bool    skip_bos = (cayley_flags[il] & 1u) != 0;
+    const int64_t n_embd   = cur->ne[0];
+
+    if (skip_bos && has_pos0 && cur->ne[1] <= 1) {
+        return cur;
+    }
+
+    ggml_tensor * Q_view = ggml_view_2d(ctx, cayley_Q[il], n_embd, r, (size_t) n_embd * sizeof(float), 0);
+    ggml_tensor * A_view = ggml_view_2d(ctx, cayley_A[il], r, n_embd, (size_t) r * sizeof(float), 0);
+
+    ggml_tensor * z      = mul_mat_f32_exact(ctx, Q_view, cur); // [r, n_tokens]
+    ggml_tensor * az     = mul_mat_f32_exact(ctx, A_view, z);   // [n_embd, n_tokens]
+    ggml_tensor * moved  = ggml_add(ctx, cur, az);
+    ggml_tensor * R_orig = ggml_sqrt(ctx, ggml_clamp(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, cur)),   1e-16f, 1e30f));
+    ggml_tensor * R_mov  = ggml_sqrt(ctx, ggml_clamp(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, moved)), 1e-16f, 1e30f));
+    moved = ggml_mul(ctx, moved, ggml_repeat(ctx, ggml_div(ctx, R_orig, R_mov), moved));
+
+    if (skip_bos && has_pos0 && cur->ne[1] > 1) {
+        ggml_tensor * head0 = ggml_view_2d(ctx, cur,   n_embd, 1,            cur->nb[1],   0);
+        ggml_tensor * tail  = ggml_view_2d(ctx, moved, n_embd, cur->ne[1]-1, moved->nb[1], moved->nb[1]);
+        moved = ggml_concat(ctx, head0, tail, 1);
+    }
+
+    return moved;
+}
+
+bool llama_adapter_cvec::init_cayley(const llama_model & model) {
+    const auto & hparams = model.hparams;
+
+    GGML_ASSERT(cayley_Q.empty());
+
+    std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = ctx_map.find(buft);
+        if (it == ctx_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ 2 * hparams.n_layer() * ggml_tensor_overhead(),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+
+            ctx_map[buft] = ctx;
+            ctxs.emplace_back(ctx);
+            return ctx;
+        }
+        return it->second;
+    };
+
+    for (size_t il = 0; il < hparams.n_layer(); il++) {
+        ggml_context * ctx = ctx_for_buft(model.select_buft(il));
+        if (!ctx) {
+            LLAMA_LOG_ERROR("%s: failed to allocate context for cayley\n", __func__);
+            return false;
+        }
+        cayley_Q.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd, CAYLEY_MAX_R));
+        cayley_A.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) CAYLEY_MAX_R * hparams.n_embd));
+    }
+    cayley_r.assign(hparams.n_layer(), 0);
+    cayley_flags.assign(hparams.n_layer(), 0);
+
+    for (auto it : ctx_map) {
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(it.second, it.first);
+        if (!buf) {
+            LLAMA_LOG_ERROR("%s: failed to allocate buffer for cayley\n", __func__);
+            return false;
+        }
+        ggml_backend_buffer_clear(buf, 0);
+        bufs.emplace_back(buf);
+    }
+
+    return true;
+}
+
+bool llama_adapter_cvec::set_cayley(
+        const llama_model & model,
+        int32_t il,
+        int32_t n_planes,
+        const float * planes,
+        const float * strengths,
+        int32_t n_embd,
+        bool skip_bos,
+        bool & changed) {
+    const auto & hparams = model.hparams;
+    changed = false;
+
+    if (il < 0 || il >= (int32_t) hparams.n_layer()) {
+        LLAMA_LOG_ERROR("%s: layer %d is out of range\n", __func__, il);
+        return false;
+    }
+
+    if (planes == nullptr || strengths == nullptr || n_planes <= 0) {
+        if ((size_t) il < cayley_r.size() && cayley_r[il] != 0) {
+            cayley_r[il] = 0;
+            changed = true;
+        }
+        return true;
+    }
+
+    if (n_embd != (int32_t) hparams.n_embd || n_planes > (CAYLEY_MAX_R / 2)) {
+        LLAMA_LOG_ERROR("%s: invalid n_planes (%d, max %d) or n_embd (%d != %u)\n",
+                __func__, n_planes, CAYLEY_MAX_R / 2, n_embd, hparams.n_embd);
+        return false;
+    }
+
+    auto dot_d = [](const std::vector<double> & a, const std::vector<double> & b) -> double {
+        double s = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) s += a[i] * b[i];
+        return s;
+    };
+    auto norm_d = [&](const std::vector<double> & a) -> double {
+        return std::sqrt(std::max(dot_d(a, a), 0.0));
+    };
+
+    struct plane_spec {
+        std::vector<double> u0;
+        std::vector<double> u1;
+        double t = 0.0;
+    };
+    std::vector<plane_spec> active;
+    std::vector<std::vector<double>> Q;
+
+    auto add_basis_vec = [&](std::vector<double> v) {
+        if ((int32_t) Q.size() >= CAYLEY_MAX_R) return;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto & q : Q) {
+                const double c = dot_d(v, q);
+                for (int32_t d = 0; d < n_embd; ++d) v[(size_t) d] -= c * q[(size_t) d];
+            }
+        }
+        const double nrm = norm_d(v);
+        if (nrm > 1e-8) {
+            for (double & x : v) x /= nrm;
+            Q.push_back(std::move(v));
+        }
+    };
+
+    for (int32_t p = 0; p < n_planes; ++p) {
+        const double tp = (double) strengths[p];
+        if (std::fabs(tp) <= 1e-8) continue;
+        const float * p0 = planes + (size_t) (2 * p + 0) * (size_t) n_embd;
+        const float * p1 = planes + (size_t) (2 * p + 1) * (size_t) n_embd;
+        std::vector<double> u0((size_t) n_embd), u1((size_t) n_embd);
+        for (int32_t d = 0; d < n_embd; ++d) {
+            u0[(size_t) d] = (double) p0[d];
+            u1[(size_t) d] = (double) p1[d];
+        }
+        const double n0 = norm_d(u0);
+        if (n0 <= 1e-8) continue;
+        for (double & x : u0) x /= n0;
+        const double c01 = dot_d(u1, u0);
+        for (int32_t d = 0; d < n_embd; ++d) u1[(size_t) d] -= c01 * u0[(size_t) d];
+        const double n1 = norm_d(u1);
+        if (n1 <= 1e-8) continue;
+        for (double & x : u1) x /= n1;
+
+        add_basis_vec(u0);
+        add_basis_vec(u1);
+        active.push_back({ std::move(u0), std::move(u1), tp });
+    }
+
+    const int32_t r = (int32_t) Q.size();
+    if (active.empty() || r < 2) {
+        if ((size_t) il < cayley_r.size() && cayley_r[il] != 0) {
+            cayley_r[il] = 0;
+            changed = true;
+        }
+        return true;
+    }
+
+    if (cayley_Q.empty() && !init_cayley(model)) {
+        return false;
+    }
+
+    // Compose exact SO(2) rotors onto span(Q) -> M in SO(r)
+    std::vector<double> M((size_t) r * (size_t) r, 0.0);
+    for (int32_t i = 0; i < r; ++i) M[(size_t) i * (size_t) r + (size_t) i] = 1.0;
+
+    for (const auto & pl : active) {
+        std::vector<double> c0((size_t) r), c1((size_t) r);
+        for (int32_t i = 0; i < r; ++i) {
+            c0[(size_t) i] = dot_d(Q[(size_t) i], pl.u0);
+            c1[(size_t) i] = dot_d(Q[(size_t) i], pl.u1);
+        }
+        const double denom = 1.0 + pl.t * pl.t;
+        const double c_m1  = (-2.0 * pl.t * pl.t) / denom;
+        const double d_rot = (2.0 * pl.t) / denom;
+
+        std::vector<double> F((size_t) r * (size_t) r, 0.0);
+        for (int32_t i = 0; i < r; ++i) {
+            for (int32_t j = 0; j < r; ++j) {
+                const double mij = (i == j ? 1.0 : 0.0)
+                    + c0[(size_t) i] * (c_m1 * c0[(size_t) j] - d_rot * c1[(size_t) j])
+                    + c1[(size_t) i] * (d_rot * c0[(size_t) j] + c_m1 * c1[(size_t) j]);
+                F[(size_t) i * (size_t) r + (size_t) j] = mij;
+            }
+        }
+        std::vector<double> M_next((size_t) r * (size_t) r, 0.0);
+        for (int32_t i = 0; i < r; ++i) {
+            for (int32_t k = 0; k < r; ++k) {
+                const double fik = F[(size_t) i * (size_t) r + (size_t) k];
+                for (int32_t j = 0; j < r; ++j) {
+                    M_next[(size_t) i * (size_t) r + (size_t) j] += fik * M[(size_t) k * (size_t) r + (size_t) j];
+                }
+            }
+        }
+        M = std::move(M_next);
+    }
+
+    for (int32_t i = 0; i < r; ++i) M[(size_t) i * (size_t) r + (size_t) i] -= 1.0; // DeltaM = M - I_r
+
+    std::vector<float> Q_f((size_t) r * (size_t) n_embd);
+    std::vector<float> A_f((size_t) n_embd * (size_t) r, 0.0f);
+    for (int32_t i = 0; i < r; ++i) {
+        for (int32_t d = 0; d < n_embd; ++d) {
+            Q_f[(size_t) i * (size_t) n_embd + (size_t) d] = (float) Q[(size_t) i][(size_t) d];
+        }
+    }
+    for (int32_t d = 0; d < n_embd; ++d) {
+        for (int32_t j = 0; j < r; ++j) {
+            double acc = 0.0;
+            for (int32_t k = 0; k < r; ++k) {
+                acc += Q[(size_t) k][(size_t) d] * M[(size_t) k * (size_t) r + (size_t) j];
+            }
+            A_f[(size_t) d * (size_t) r + (size_t) j] = (float) acc;
+        }
+    }
+
+    ggml_backend_tensor_set(cayley_Q[il], Q_f.data(), 0, Q_f.size() * sizeof(float));
+    ggml_backend_tensor_set(cayley_A[il], A_f.data(), 0, A_f.size() * sizeof(float));
+
+    const uint8_t flg = skip_bos ? 1u : 0u;
+    if (cayley_r[il] != r || cayley_flags[il] != flg) {
+        cayley_r[il]     = r;
+        cayley_flags[il] = flg;
+        changed          = true;
+    }
+
+    return true;
+}
+
+bool llama_adapter_cvec::clear_cayley() {
+    bool any = false;
+    for (size_t il = 0; il < cayley_r.size(); il++) {
+        any = any || (cayley_r[il] != 0);
+        cayley_r[il] = 0;
+    }
+    return any;
+}
+
+ggml_tensor * llama_adapter_cvec::apply_transplant(ggml_context * ctx, ggml_tensor * cur, int il, bool has_pos0) const {
+    if (il < 0 || (size_t) il >= trans_flags.size() || (trans_flags[il] & 1u) == 0) {
+        return cur;
+    }
+
+    const bool    skip_bos = (trans_flags[il] & 2u) != 0;
+    const int64_t n_embd   = cur->ne[0];
+
+    if (skip_bos && has_pos0 && cur->ne[1] <= 1) {
+        return cur;
+    }
+
+    ggml_tensor * norm2         = ggml_sum_rows(ctx, ggml_sqr(ctx, cur)); // [1, n_tokens]
+    ggml_tensor * R_orig        = ggml_sqrt(ctx, ggml_clamp(ctx, norm2, 1e-16f, 1e30f));
+    ggml_tensor * c_cur         = mul_mat_f32_exact(ctx, trans_U[il], cur); // [2, n_tokens]
+    ggml_tensor * c_target      = ggml_add(ctx, c_cur, ggml_repeat(ctx, trans_donor[il], c_cur));
+    ggml_tensor * c_target_norm = ggml_sqrt(ctx, ggml_clamp(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, c_target)), 1e-12f, 1e30f));
+    ggml_tensor * max_cap       = ggml_mul(ctx, R_orig, ggml_repeat(ctx, trans_par[il], R_orig));
+    ggml_tensor * scale_cap     = ggml_clamp(ctx, ggml_div(ctx, max_cap, c_target_norm), 0.0f, 1.0f);
+    ggml_tensor * c_safe        = ggml_mul(ctx, c_target, ggml_repeat(ctx, scale_cap, c_target));
+
+    ggml_tensor * proj_cur      = mul_mat_f32_exact(ctx, trans_UT[il], c_cur); // [n_embd, n_tokens]
+    ggml_tensor * h_orth        = ggml_sub(ctx, cur, proj_cur);
+    ggml_tensor * h_orth_norm   = ggml_sqrt(ctx, ggml_clamp(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, h_orth)), 1e-12f, 1e30f));
+    ggml_tensor * c_safe_sq     = ggml_sum_rows(ctx, ggml_sqr(ctx, c_safe));
+    ggml_tensor * rem_norm      = ggml_sqrt(ctx, ggml_relu(ctx, ggml_sub(ctx, norm2, c_safe_sq)));
+    ggml_tensor * orth_scale    = ggml_div(ctx, rem_norm, h_orth_norm);
+
+    ggml_tensor * proj_safe     = mul_mat_f32_exact(ctx, trans_UT[il], c_safe);
+    ggml_tensor * moved         = ggml_add(ctx, ggml_mul(ctx, h_orth, ggml_repeat(ctx, orth_scale, h_orth)), proj_safe);
+    ggml_tensor * R_mov         = ggml_sqrt(ctx, ggml_clamp(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, moved)), 1e-16f, 1e30f));
+    moved = ggml_mul(ctx, moved, ggml_repeat(ctx, ggml_div(ctx, R_orig, R_mov), moved));
+
+    if (skip_bos && has_pos0 && cur->ne[1] > 1) {
+        ggml_tensor * head0 = ggml_view_2d(ctx, cur,   n_embd, 1,            cur->nb[1],   0);
+        ggml_tensor * tail  = ggml_view_2d(ctx, moved, n_embd, cur->ne[1]-1, moved->nb[1], moved->nb[1]);
+        moved = ggml_concat(ctx, head0, tail, 1);
+    }
+
+    return moved;
+}
+
+bool llama_adapter_cvec::init_transplant(const llama_model & model) {
+    const auto & hparams = model.hparams;
+
+    GGML_ASSERT(trans_U.empty());
+
+    std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = ctx_map.find(buft);
+        if (it == ctx_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ 4 * hparams.n_layer() * ggml_tensor_overhead(),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+
+            ctx_map[buft] = ctx;
+            ctxs.emplace_back(ctx);
+            return ctx;
+        }
+        return it->second;
+    };
+
+    for (size_t il = 0; il < hparams.n_layer(); il++) {
+        ggml_context * ctx = ctx_for_buft(model.select_buft(il));
+        if (!ctx) {
+            LLAMA_LOG_ERROR("%s: failed to allocate context for transplant\n", __func__);
+            return false;
+        }
+        trans_U.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd, 2));
+        trans_UT.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, hparams.n_embd));
+        trans_donor.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2));
+        trans_par.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1));
+    }
+    trans_flags.assign(hparams.n_layer(), 0);
+
+    for (auto it : ctx_map) {
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(it.second, it.first);
+        if (!buf) {
+            LLAMA_LOG_ERROR("%s: failed to allocate buffer for transplant\n", __func__);
+            return false;
+        }
+        ggml_backend_buffer_clear(buf, 0);
+        bufs.emplace_back(buf);
+    }
+
+    return true;
+}
+
+bool llama_adapter_cvec::set_transplant(
+        const llama_model & model,
+        int32_t il,
+        const float * U2,
+        const float * donor_coords,
+        int32_t n_embd,
+        float max_cap_frac,
+        bool skip_bos,
+        bool & changed) {
+    const auto & hparams = model.hparams;
+    changed = false;
+
+    if (il < 0 || il >= (int32_t) hparams.n_layer()) {
+        LLAMA_LOG_ERROR("%s: layer %d is out of range\n", __func__, il);
+        return false;
+    }
+
+    if (U2 == nullptr || donor_coords == nullptr) {
+        if ((size_t) il < trans_flags.size() && trans_flags[il] != 0) {
+            trans_flags[il] = 0;
+            changed = true;
+        }
+        return true;
+    }
+
+    if (n_embd != (int32_t) hparams.n_embd) {
+        LLAMA_LOG_ERROR("%s: transplant n_embd (%d) != model (%u)\n", __func__, n_embd, hparams.n_embd);
+        return false;
+    }
+
+    std::vector<double> u0((size_t) n_embd), u1((size_t) n_embd);
+    double n0 = 0.0;
+    for (int32_t d = 0; d < n_embd; ++d) {
+        u0[(size_t) d] = (double) U2[d];
+        u1[(size_t) d] = (double) U2[n_embd + d];
+        n0 += u0[(size_t) d] * u0[(size_t) d];
+    }
+    n0 = std::sqrt(std::max(n0, 0.0));
+    if (n0 <= 1e-8) {
+        return false;
+    }
+    for (double & x : u0) x /= n0;
+    double c01 = 0.0;
+    for (int32_t d = 0; d < n_embd; ++d) c01 += u1[(size_t) d] * u0[(size_t) d];
+    double n1 = 0.0;
+    for (int32_t d = 0; d < n_embd; ++d) {
+        u1[(size_t) d] -= c01 * u0[(size_t) d];
+        n1 += u1[(size_t) d] * u1[(size_t) d];
+    }
+    n1 = std::sqrt(std::max(n1, 0.0));
+    if (n1 <= 1e-8) {
+        return false;
+    }
+    for (double & x : u1) x /= n1;
+
+    if (trans_U.empty() && !init_transplant(model)) {
+        return false;
+    }
+
+    std::vector<float> U_f((size_t) 2 * (size_t) n_embd);
+    std::vector<float> UT_f((size_t) n_embd * 2);
+    for (int32_t d = 0; d < n_embd; ++d) {
+        U_f[(size_t) d]                 = (float) u0[(size_t) d];
+        U_f[(size_t) n_embd + d]        = (float) u1[(size_t) d];
+        UT_f[(size_t) d * 2 + 0]        = (float) u0[(size_t) d];
+        UT_f[(size_t) d * 2 + 1]        = (float) u1[(size_t) d];
+    }
+    const float cap_f = std::clamp(max_cap_frac, 0.05f, 0.999f);
+    ggml_backend_tensor_set(trans_U[il],     U_f.data(),   0, U_f.size() * sizeof(float));
+    ggml_backend_tensor_set(trans_UT[il],    UT_f.data(),  0, UT_f.size() * sizeof(float));
+    ggml_backend_tensor_set(trans_donor[il], donor_coords, 0, 2 * sizeof(float));
+    ggml_backend_tensor_set(trans_par[il],   &cap_f,       0, sizeof(float));
+
+    const uint8_t flg = 1u | (skip_bos ? 2u : 0u);
+    if (trans_flags[il] != flg) {
+        trans_flags[il] = flg;
+        changed         = true;
+    }
+
+    return true;
+}
+
+bool llama_adapter_cvec::clear_transplant() {
+    bool any = false;
+    for (size_t il = 0; il < trans_flags.size(); il++) {
+        any = any || (trans_flags[il] != 0);
+        trans_flags[il] = 0;
+    }
+    return any;
 }
 
 bool llama_adapter_cvec::init(const llama_model & model) {
     const auto & hparams = model.hparams;
 
     GGML_ASSERT(tensors.empty());
-    GGML_ASSERT(ctxs.empty());
-    GGML_ASSERT(bufs.empty());
 
     // create a context for each buffer type
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;

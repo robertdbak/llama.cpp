@@ -101,6 +101,8 @@ add_library(${TARGET}
     ngram-map.h
     ngram-mod.cpp
     ngram-mod.h
+    npz-adapter.cpp
+    npz-adapter.h
     peg-parser.cpp
     peg-parser.h
     preset.cpp
@@ -153,7 +155,7 @@ if (BUILD_SHARED_LIBS)
 endif()
 
 target_link_libraries(${TARGET} PUBLIC  llama-common-base)
-target_link_libraries(${TARGET} PRIVATE cpp-httplib)
+target_link_libraries(${TARGET} PRIVATE cpp-httplib vendor::stb)
 
 if (LLAMA_LLGUIDANCE)
     include(ExternalProject)

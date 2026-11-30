@@ -143,6 +143,63 @@ struct llama_context {
 
     bool adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
+    bool set_adapter_tunnel(
+            int32_t   il,
+        const float * dir,
+            int32_t   n_embd,
+              float   target,
+              float   cap,
+              float   tol);
+
+    void clear_adapter_tunnel();
+
+    bool set_adapter_ot(
+            int32_t   il,
+            int32_t   k,
+        const float * U,
+            int32_t   n_embd,
+        const float * shape_c,
+        const float * M_col,
+              float   target,
+              float   cap,
+              float   tol);
+
+    void clear_adapter_ot();
+
+    bool set_adapter_subspace(
+            int32_t   il,
+            int32_t   r,
+            int32_t   n_embd,
+        const float * mu,
+        const float * W,
+        const float * A,
+              float   keep_res,
+              float   scale,
+               bool   preserve_norm,
+               bool   skip_bos);
+
+    void clear_adapter_subspace();
+
+    bool set_adapter_cayley(
+            int32_t   il,
+            int32_t   n_planes,
+        const float * planes,
+        const float * strengths,
+            int32_t   n_embd,
+               bool   skip_bos);
+
+    void clear_adapter_cayley();
+
+    bool set_adapter_transplant(
+            int32_t   il,
+        const float * U2,
+        const float * donor_coords,
+            int32_t   n_embd,
+              float   max_cap_frac,
+               bool   skip_bos);
+
+    void clear_adapter_transplant();
+
     bool set_adapter_cvec(
             const float * data,
                  size_t   len,

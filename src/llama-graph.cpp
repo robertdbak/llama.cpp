@@ -1781,7 +1781,8 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
 ggml_tensor * llm_graph_context::build_cvec(
          ggml_tensor * cur,
                  int   il) const {
-    return cvec->apply_to(ctx0, cur, il);
+    const bool has_pos0 = ubatch.pos && ubatch.n_tokens > 0 && ubatch.pos[0] == 0;
+    return cvec->apply_to(ctx0, cur, il, has_pos0);
 }
 
 ggml_tensor * llm_graph_context::build_hadamard_input(

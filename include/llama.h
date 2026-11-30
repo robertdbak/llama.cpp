@@ -605,6 +605,29 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_ff         (const struct llama_model * model, int32_t il);
+    LLAMA_API const char * llama_model_layer_operator_type(const struct llama_model * model, int32_t il);
+
+    // Project layer il's FFN value columns W_down [n_embd, n_ff] onto row-major U_sub [k_sub, n_embd],
+    // writing [k_sub, n_ff] to out_proj (if non-NULL) and column L2 norms [n_ff] to out_col_norms (if non-NULL).
+    // Returns n_ff on success, <= 0 if layer il has no dense ffn_down tensor.
+    LLAMA_API int32_t llama_model_ffn_subspace_proj(
+            const struct llama_model * model,
+                             int32_t   il,
+                         const float * U_sub,
+                             int32_t   k_sub,
+                               float * out_proj,
+                               float * out_col_norms);
+
+    // Geva et al. (2022) vocabulary unembedding readout for `n_neurons` FFN value columns at layer il:
+    // logits[m, :] = W_U @ ((gamma_final * v_{il, j_m}) / ||v_{il, j_m}||_2), writing [n_neurons, n_vocab] to out_logits.
+    // Returns n_vocab on success, <= 0 on failure.
+    LLAMA_API int32_t llama_model_neuron_vocab_logits(
+            const struct llama_model * model,
+                             int32_t   il,
+                       const int32_t * neuron_idxs,
+                             int32_t   n_neurons,
+                               float * out_logits);
 
     // Get the model's RoPE frequency scaling factor
     LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);
@@ -772,6 +795,92 @@ extern "C" {
                          int32_t   n_embd,
                          int32_t   il_start,
                          int32_t   il_end);
+
+    // Hold every token's state at the output of layer il in a tunnel along a direction: its reading along `dir`
+    // (h . dir, dir a unit vector of n_embd floats) is brought to within `tol` of `target`, moved by at most `cap`,
+    // and the state's norm is kept. A state whose reading is already inside the band is left as it is, so the
+    // steering is TO a level and does not stack from token to token (unlike a control vector, which adds the same
+    // vector everywhere). Applies to every token decoded while it is set: set it after the prompt to steer only
+    // what is generated. dir == NULL turns that layer's tunnel off. Returns 0 on success.
+    LLAMA_API int32_t llama_set_adapter_tunnel(
+            struct llama_context * ctx,
+                         int32_t   il,
+                     const float * dir,
+                         int32_t   n_embd,
+                           float   target,
+                           float   cap,
+                           float   tol);
+
+    // Turn every layer's tunnel off.
+    LLAMA_API void llama_clear_adapter_tunnel(struct llama_context * ctx);
+
+    // Subspace OT hold + exact planar rotation at layer il (`k` in 1..32; k <= 0 or U == NULL turns layer off).
+    // U is row-major (k, n_embd) where U[0] is the held direction and U[1..k-1] span the orthogonal prosody
+    // shape subspace; shape_c is (k-1,) center and M_col is (k-1, k-1) row-major = shape_alpha * (A_perp - I).
+    LLAMA_API int32_t llama_set_adapter_ot(
+            struct llama_context * ctx,
+                         int32_t   il,
+                         int32_t   k,
+                     const float * U,
+                         int32_t   n_embd,
+                     const float * shape_c,
+                     const float * M_col,
+                           float   target,
+                           float   cap,
+                           float   tol);
+
+    LLAMA_API void llama_clear_adapter_ot(struct llama_context * ctx);
+
+    // Low-rank affine subspace filter / glasses operator at layer il (`r` in 1..64; r <= 0 or W == NULL turns layer off).
+    //   z     = W @ (h - mu)                                          [r, n_tokens], named "subspace_z-%d"
+    //   moved = keep_res * h + (1 - keep_res) * mu + scale * (A @ z)  [n_embd, n_tokens]
+    // W is row-major (r, n_embd), A is row-major (n_embd, r), and mu is (n_embd,) (or NULL for zero origin).
+    // preserve_norm != 0 rescales modified tokens to keep ||h||_2; skip_bos != 0 leaves sequence position 0 untouched.
+    LLAMA_API int32_t llama_set_adapter_subspace(
+            struct llama_context * ctx,
+                         int32_t   il,
+                         int32_t   r,
+                         int32_t   n_embd,
+                     const float * mu,
+                     const float * W,
+                     const float * A,
+                           float   keep_res,
+                           float   scale,
+                         int32_t   preserve_norm,
+                         int32_t   skip_bos);
+
+    LLAMA_API void llama_clear_adapter_subspace(struct llama_context * ctx);
+
+    // Exact rational SO(2) / multi-plane SO(r) Stiefel Cayley rotor at layer il (0.0% norm drift).
+    // `planes` is row-major (n_planes, 2, n_embd) where each plane p has two n_embd rows [u0, u1];
+    // `strengths` has `n_planes` tangent parameters t_p with c=(1-t^2)/(1+t^2), d=2t/(1+t^2),
+    // R(t) = [[c, -d], [d, c]], acting on column h as h' = h + U_2 (R(t) - I_2) (U_2^T h).
+    // Multiple planes at layer il compose in float64 onto an orthonormal basis Q (rank r <= 32).
+    // n_planes <= 0 or planes == NULL turns layer il's Cayley rotor off.
+    LLAMA_API int32_t llama_set_adapter_cayley(
+            struct llama_context * ctx,
+                         int32_t   il,
+                         int32_t   n_planes,
+                     const float * planes,
+                     const float * strengths,
+                         int32_t   n_embd,
+                         int32_t   skip_bos);
+
+    LLAMA_API void llama_clear_adapter_cayley(struct llama_context * ctx);
+
+    // Exact geodesic SO(3) \subset SO(D) sphere-preserving 2D subspace transplant at layer il (0.0% norm drift).
+    // U2 is row-major (2, n_embd) orthonormal Stiefel plane; donor_coords is (2,) target coordinate shift.
+    // U2 == NULL or donor_coords == NULL turns layer il's transplant off.
+    LLAMA_API int32_t llama_set_adapter_transplant(
+            struct llama_context * ctx,
+                         int32_t   il,
+                     const float * U2,
+                     const float * donor_coords,
+                         int32_t   n_embd,
+                           float   max_cap_frac,
+                         int32_t   skip_bos);
+
+    LLAMA_API void llama_clear_adapter_transplant(struct llama_context * ctx);
 
     //
     // Memory

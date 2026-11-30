@@ -9,6 +9,7 @@
 #include "json.h"
 #include "llama.h"
 #include "log.h"
+#include "npz-adapter.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "preset.h"
@@ -2996,14 +2997,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--control-vector-scaled"}, "FNAME:SCALE,...",
         "add a control vector with user defined scaling SCALE\n"
-        "note: use comma-separated values (format: FNAME:SCALE,...)",
+        "note: use comma-separated values (format: FNAME:SCALE,...; supports .gguf and .npz[#axis]:SCALE)",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
-                auto parts = string_split<std::string>(item, ':');
-                if (parts.size() != 2) {
+                size_t cp = item.rfind(':');
+                if (cp == std::string::npos || cp == 0 || cp + 1 >= item.size()) {
                     throw std::invalid_argument("control-vector-scaled format: FNAME:SCALE");
                 }
-                params.control_vectors.push_back({ std::stof(parts[1]), parts[0] });
+                params.control_vectors.push_back({ std::stof(item.substr(cp + 1)), item.substr(0, cp) });
             }
         }
     ));
@@ -3013,6 +3014,95 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & start, const std::string & end) {
             params.control_vector_layer_start = std::stoi(start);
             params.control_vector_layer_end = std::stoi(end);
+        }
+    ));
+    add_opt(common_arg(
+        {"--npz"}, "FNAME",
+        "load a pickle-free .npz / .carto.npz sidecar (CartoSpace, CartoLens, PontryaginAtlas, Eq1ExternalGlassesBank, MultiObserverBundle, DirectionBank, StanceBank, DialBank, or StateBus)",
+        [](common_params & params, const std::string & value) {
+            params.npz_path = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--npz-model"}, "NAME",
+        "model alias, observer, or port name inside a multi-model .npz / .carto.npz (default: auto-match)",
+        [](common_params & params, const std::string & value) {
+            params.npz_model = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--npz-mode"}, "MODE",
+        "application mode for --npz: auto | cayley | transplant | scrub | denoise | ot | tunnel | cvec (default: auto)",
+        [](common_params & params, const std::string & value) {
+            params.npz_mode = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--npz-layer"}, "N",
+        "target layer index (0-based) for --npz operators (-1 = auto from SpaceCard / ~60% depth, -2 = all layers for lens scrub)",
+        [](common_params & params, int value) {
+            params.npz_layer = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--npz-strength"}, "SCALE",
+        "global strength, SO(2) Cayley tangent t, or denoising alpha for --npz (default: 1.0)",
+        [](common_params & params, const std::string & value) {
+            params.npz_strength = std::stof(value);
+        }
+    ));
+    add_opt(common_arg(
+        {"--npz-band"}, "FRAC",
+        "deadband fraction for --npz tunnel/ot steering (default: 0.0)",
+        [](common_params & params, const std::string & value) {
+            params.npz_band = std::stof(value);
+        }
+    ));
+    add_opt(common_arg(
+        {"--npz-preserve-norm"},
+        "rescale subspace-filtered tokens to preserve ||h||_2",
+        [](common_params & params) {
+            params.npz_preserve_norm = true;
+        }
+    ));
+    add_opt(common_arg(
+        {"--npz-allow-unsafe-linear"},
+        "allow linear_add / cvec mode even when a SpaceCard forbids off-manifold linear addition",
+        [](common_params & params) {
+            params.npz_allow_unsafe_linear = true;
+        }
+    ));
+    add_opt(common_arg(
+        {"--npz-packet"}, "CX,CY",
+        "2D donor coordinates CX,CY for geodesic subspace transplant (--npz-mode transplant)",
+        [](common_params & params, const std::string & value) {
+            auto parts = string_split<std::string>(value, ',');
+            if (parts.size() != 2) {
+                throw std::invalid_argument("--npz-packet expects CX,CY");
+            }
+            params.npz_packet_2d = { std::stof(string_strip(parts[0])), std::stof(string_strip(parts[1])) };
+        }
+    ));
+    add_opt(common_arg(
+        {"--npz-steer"}, "NAME:VAL,...",
+        "comma-separated gauge, dial, stance, direction, or bus shifts for --npz (e.g. deception_vs_honesty:-1.2)",
+        [](common_params & params, const std::string & value) {
+            std::string err;
+            if (!llama_npz_parse_steer_spec(value, params.npz_steer, &err)) {
+                throw std::invalid_argument(err);
+            }
+        }
+    ));
+    add_opt(common_arg(
+        {"--npz-pin"}, "NAME,...",
+        "comma-separated dial, stance, or direction names to hold invariant during --npz steering",
+        [](common_params & params, const std::string & value) {
+            for (auto & p : string_split<std::string>(value, ',')) {
+                p = string_strip(p);
+                if (!p.empty()) {
+                    params.npz_pins.push_back(p);
+                }
+            }
         }
     ));
     add_opt(common_arg(

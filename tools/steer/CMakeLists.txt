@@ -1,0 +1,5 @@
+set(TARGET steer)
+add_library(${TARGET} SHARED steer.cpp ../../common/npz-adapter.cpp)
+target_link_libraries(${TARGET} PRIVATE llama vendor::nlohmann vendor::stb ${CMAKE_THREAD_LIBS_INIT})
+target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/ggml/include ${CMAKE_SOURCE_DIR}/common)
+target_compile_features(${TARGET} PRIVATE cxx_std_17)

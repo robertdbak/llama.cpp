@@ -3720,6 +3720,30 @@ int32_t llama_model_n_swa(const llama_model * model) {
     return model->hparams.n_swa;
 }
 
+int32_t llama_model_n_ff(const llama_model * model, int32_t il) {
+    if (!model || il < 0 || il >= (int32_t) model->hparams.n_layer()) {
+        return 0;
+    }
+    return (int32_t) model->hparams.n_ff((uint32_t) il);
+}
+
+const char * llama_model_layer_operator_type(const llama_model * model, int32_t il) {
+    if (!model || il < 0 || il >= (int32_t) model->hparams.n_layer()) {
+        return "unknown";
+    }
+    const uint32_t u = (uint32_t) il;
+    if (model->hparams.is_recr(u)) {
+        if (model->hparams.n_shortconv_l_cache != 0 || model->hparams.n_sconv_channels != 0) {
+            return "conv";
+        }
+        return "linear_attention";
+    }
+    if (model->hparams.is_swa(u)) {
+        return "sliding_attention";
+    }
+    return "full_attention";
+}
+
 
 uint32_t llama_model_n_cls_out(const struct llama_model * model) {
     return model->hparams.n_cls_out;
@@ -4310,4 +4334,161 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
     }
 
     return n_tokens * (uint32_t) tensor->ne[0];
+}
+
+int32_t llama_model_ffn_subspace_proj(
+        const struct llama_model * model,
+                         int32_t   il,
+                     const float * U_sub,
+                         int32_t   k_sub,
+                           float * out_proj,
+                           float * out_col_norms) {
+    if (!model || il < 0 || il >= (int32_t) model->layers.size()) {
+        return -1;
+    }
+    const ggml_tensor * w_down = model->layers[il].ffn_down;
+    if (!w_down) {
+        w_down = model->layers[il].ffn_down_shexp;
+    }
+    if (!w_down || w_down->ne[0] <= 0 || w_down->ne[1] <= 0) {
+        return -1;
+    }
+    const int64_t n_ff   = w_down->ne[0];
+    const int64_t n_embd = w_down->ne[1];
+    if (n_embd != (int64_t) model->hparams.n_embd) {
+        return -1;
+    }
+    if (!out_proj && !out_col_norms) {
+        return (int32_t) n_ff;
+    }
+
+    std::vector<double> proj_acc;
+    if (out_proj && U_sub && k_sub > 0) {
+        proj_acc.assign((size_t) k_sub * (size_t) n_ff, 0.0);
+    }
+    std::vector<double> sq_acc;
+    if (out_col_norms) {
+        sq_acc.assign((size_t) n_ff, 0.0);
+    }
+
+    const int64_t chunk = 64;
+    std::vector<float> row_buf((size_t) chunk * (size_t) n_ff);
+    for (int64_t r0 = 0; r0 < n_embd; r0 += chunk) {
+        const int64_t nr = std::min(chunk, n_embd - r0);
+        llama_tensor_rows_to_f32(w_down, r0, nr, row_buf.data());
+        for (int64_t dr = 0; dr < nr; ++dr) {
+            const int64_t d = r0 + dr;
+            const float * rptr = row_buf.data() + (size_t) dr * (size_t) n_ff;
+            if (!sq_acc.empty()) {
+                for (int64_t j = 0; j < n_ff; ++j) {
+                    const double v = (double) rptr[j];
+                    sq_acc[(size_t) j] += v * v;
+                }
+            }
+            if (!proj_acc.empty()) {
+                for (int32_t k = 0; k < k_sub; ++k) {
+                    const double u_kd = (double) U_sub[(size_t) k * (size_t) n_embd + (size_t) d];
+                    if (u_kd == 0.0) continue;
+                    double * dst = proj_acc.data() + (size_t) k * (size_t) n_ff;
+                    for (int64_t j = 0; j < n_ff; ++j) {
+                        dst[j] += u_kd * (double) rptr[j];
+                    }
+                }
+            }
+        }
+    }
+
+    if (!proj_acc.empty()) {
+        for (size_t i = 0; i < proj_acc.size(); ++i) {
+            out_proj[i] = (float) proj_acc[i];
+        }
+    }
+    if (!sq_acc.empty()) {
+        for (int64_t j = 0; j < n_ff; ++j) {
+            out_col_norms[j] = (float) std::sqrt(std::max(sq_acc[(size_t) j], 0.0));
+        }
+    }
+    return (int32_t) n_ff;
+}
+
+int32_t llama_model_neuron_vocab_logits(
+        const struct llama_model * model,
+                         int32_t   il,
+                   const int32_t * neuron_idxs,
+                         int32_t   n_neurons,
+                           float * out_logits) {
+    if (!model || il < 0 || il >= (int32_t) model->layers.size() || !neuron_idxs || n_neurons <= 0 || !out_logits) {
+        return -1;
+    }
+    const ggml_tensor * w_down = model->layers[il].ffn_down;
+    if (!w_down) {
+        w_down = model->layers[il].ffn_down_shexp;
+    }
+    const ggml_tensor * w_out = model->output ? model->output : model->tok_embd;
+    if (!w_down || !w_out) {
+        return -1;
+    }
+    const int64_t n_ff    = w_down->ne[0];
+    const int64_t n_embd  = w_down->ne[1];
+    const int64_t n_vocab = w_out->ne[1];
+    if (w_out->ne[0] != n_embd || n_vocab <= 0) {
+        return -1;
+    }
+    for (int32_t m = 0; m < n_neurons; ++m) {
+        if (neuron_idxs[m] < 0 || neuron_idxs[m] >= n_ff) {
+            return -1;
+        }
+    }
+
+    // 1. Extract value columns V[m, d] = W_down[d, neuron_idxs[m]]
+    std::vector<float> V((size_t) n_neurons * (size_t) n_embd, 0.0f);
+    const int64_t chunk_d = 64;
+    std::vector<float> row_buf_d((size_t) chunk_d * (size_t) n_ff);
+    for (int64_t r0 = 0; r0 < n_embd; r0 += chunk_d) {
+        const int64_t nr = std::min(chunk_d, n_embd - r0);
+        llama_tensor_rows_to_f32(w_down, r0, nr, row_buf_d.data());
+        for (int64_t dr = 0; dr < nr; ++dr) {
+            const int64_t d = r0 + dr;
+            const float * rptr = row_buf_d.data() + (size_t) dr * (size_t) n_ff;
+            for (int32_t m = 0; m < n_neurons; ++m) {
+                V[(size_t) m * (size_t) n_embd + (size_t) d] = rptr[neuron_idxs[m]];
+            }
+        }
+    }
+
+    // 2. Unit-normalize each neuron value vector and apply final output_norm scale gamma
+    std::vector<float> gamma((size_t) n_embd, 1.0f);
+    if (model->output_norm && model->output_norm->ne[0] == n_embd) {
+        llama_tensor_rows_to_f32(model->output_norm, 0, 1, gamma.data());
+    }
+    for (int32_t m = 0; m < n_neurons; ++m) {
+        float * vm = V.data() + (size_t) m * (size_t) n_embd;
+        double nrm2 = 0.0;
+        for (int64_t d = 0; d < n_embd; ++d) nrm2 += (double) vm[d] * (double) vm[d];
+        const float inv_nrm = 1.0f / (float) std::max(std::sqrt(nrm2), 1e-8);
+        for (int64_t d = 0; d < n_embd; ++d) {
+            vm[d] = vm[d] * inv_nrm * gamma[(size_t) d];
+        }
+    }
+
+    // 3. Stream W_U [n_vocab, n_embd] in cache-friendly chunks to compute logits [n_neurons, n_vocab]
+    const int64_t chunk_v = 1024;
+    std::vector<float> row_buf_v((size_t) chunk_v * (size_t) n_embd);
+    for (int64_t v0 = 0; v0 < n_vocab; v0 += chunk_v) {
+        const int64_t nv = std::min(chunk_v, n_vocab - v0);
+        llama_tensor_rows_to_f32(w_out, v0, nv, row_buf_v.data());
+        for (int64_t dv = 0; dv < nv; ++dv) {
+            const int64_t v = v0 + dv;
+            const float * wptr = row_buf_v.data() + (size_t) dv * (size_t) n_embd;
+            for (int32_t m = 0; m < n_neurons; ++m) {
+                const float * vm = V.data() + (size_t) m * (size_t) n_embd;
+                double acc = 0.0;
+                for (int64_t d = 0; d < n_embd; ++d) {
+                    acc += (double) vm[d] * (double) wptr[d];
+                }
+                out_logits[(size_t) m * (size_t) n_vocab + (size_t) v] = (float) acc;
+            }
+        }
+    }
+    return (int32_t) n_vocab;
 }

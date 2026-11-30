@@ -27,6 +27,7 @@
 #include "ggml.h"
 #include "llama.h"
 #include "log.h"
+#include "npz-adapter.h"
 
 #ifdef _WIN32
 #    define WIN32_LEAN_AND_MEAN
@@ -376,6 +377,8 @@ struct cmd_params {
     bool                             no_warmup;
     output_formats                   output_format;
     output_formats                   output_format_stderr;
+    std::string                      npz_path;
+    llama_npz_apply_params           npz_apply;
 };
 
 static const cmd_params cmd_params_defaults = {
@@ -422,6 +425,8 @@ static const cmd_params cmd_params_defaults = {
     /* no_warmup            */ false,
     /* output_format        */ MARKDOWN,
     /* output_format_stderr */ NONE,
+    /* npz_path             */ "",
+    /* npz_apply            */ {},
 };
 
 static void print_usage(int /* argc */, char ** argv) {
@@ -1044,6 +1049,29 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 auto p = string_split<std::string>(argv[i], split_delim);
                 for (const auto & v : p) {
                     params.fit_params_min_ctx.push_back(std::stoul(v));
+                }
+            } else if (arg == "--npz") {
+                if (++i >= argc) { invalid_param = true; break; }
+                params.npz_path = argv[i];
+            } else if (arg == "--npz-model") {
+                if (++i >= argc) { invalid_param = true; break; }
+                params.npz_apply.model_name = argv[i];
+            } else if (arg == "--npz-mode") {
+                if (++i >= argc) { invalid_param = true; break; }
+                params.npz_apply.mode = argv[i];
+            } else if (arg == "--npz-layer") {
+                if (++i >= argc) { invalid_param = true; break; }
+                params.npz_apply.layer = std::stoi(argv[i]);
+            } else if (arg == "--npz-strength") {
+                if (++i >= argc) { invalid_param = true; break; }
+                params.npz_apply.strength = std::stof(argv[i]);
+            } else if (arg == "--npz-steer") {
+                if (++i >= argc) { invalid_param = true; break; }
+                std::string serr;
+                if (!llama_npz_parse_steer_spec(argv[i], params.npz_apply.steer, &serr)) {
+                    fprintf(stderr, "error: %s\n", serr.c_str());
+                    invalid_param = true;
+                    break;
                 }
             } else {
                 invalid_param = true;
@@ -2278,6 +2306,16 @@ int llama_bench(int argc, char ** argv) {
         p_err->print_header(params);
     }
 
+    std::unique_ptr<llama_npz_bundle> npz_bundle;
+    if (!params.npz_path.empty()) {
+        std::string npz_err;
+        npz_bundle = llama_npz_bundle::load_from_file(params.npz_path, &npz_err);
+        if (!npz_bundle) {
+            fprintf(stderr, "%s: error loading --npz '%s': %s\n", __func__, params.npz_path.c_str(), npz_err.c_str());
+            return 1;
+        }
+    }
+
     std::vector<cmd_params_instance> params_instances = get_cmd_params_instances(params);
 
     llama_model *               lmodel    = nullptr;
@@ -2363,6 +2401,16 @@ int llama_bench(int argc, char ** argv) {
             fprintf(stderr, "%s: error: failed to create context with model '%s'\n", __func__, inst.model.c_str());
             llama_model_free(lmodel);
             return 1;
+        }
+
+        if (npz_bundle) {
+            std::string npz_err;
+            if (!npz_bundle->apply_to_context(ctx, params.npz_apply, &npz_err)) {
+                fprintf(stderr, "%s: error applying --npz '%s': %s\n", __func__, params.npz_path.c_str(), npz_err.c_str());
+                llama_free(ctx);
+                llama_model_free(lmodel);
+                return 1;
+            }
         }
 
         test t(inst, lmodel, ctx);

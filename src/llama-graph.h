@@ -950,6 +950,12 @@ struct llm_graph_params {
             return false;
         }
 
+        const bool pos0_a = ubatch.pos && ubatch.n_tokens > 0 && ubatch.pos[0] == 0;
+        const bool pos0_b = other.ubatch.pos && other.ubatch.n_tokens > 0 && other.ubatch.pos[0] == 0;
+        if (pos0_a != pos0_b) {
+            return false;
+        }
+
         if (!samplers_equal(samplers, other.samplers)) {
             return false;
         }
